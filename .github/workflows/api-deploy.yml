@@ -1,0 +1,29 @@
+name: api-deploy
+on:
+  push:
+    branches: [main]
+    paths: ["api/**", "data/attestations.json", "Dockerfile"]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Build and deploy to Cloud Run
+        run: |
+          gcloud run deploy assurance-api \
+            --project tongues-516304 \
+            --region europe-west1 \
+            --source . \
+            --allow-unauthenticated \
+            --max-instances 2 \
+            --timeout 30 \
+            --set-env-vars LEDGER_PATH=/app/data/attestations.json
