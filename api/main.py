@@ -11,8 +11,9 @@ Fixed rules (approved spec v0.3, section 1):
 import hashlib
 import json
 import os
+import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -99,9 +100,68 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Every time field the API emits (5 Dec work order: ISO 8601 UTC only).
+TIME_FIELDS = {
+    "ledger_generated_at",
+    "checked_at",
+    "newest_attestation",
+    "oldest_attestation",
+    "expires_at",
+    "published_at",
+}
+# Display strings of the form "Sat 2026-11-21 7:06 PM CET (UTC+01:00)" are
+# parsed, not passed through, so a caller never sees one.
+_DISPLAY_TS = re.compile(
+    r"^(?P<body>[A-Za-z]{3}\s+\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?\s+(?:AM|PM))"
+    r"(?:\s+[^)]+?)?\s*\(UTC(?P<sign>[+-])(?P<oh>\d{2}):(?P<om>\d{2})\)$"
+)
+
+
+def _iso_utc(value):
+    """Emit a time field as ISO 8601 UTC ("2026-11-21T18:06:00Z").
+
+    The ledger holds ISO already; anything that still parses (including a
+    display string) is normalised. Unparseable input is passed through
+    unchanged, where the API's ISO guard test fails the build.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    parsed = None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        match = _DISPLAY_TS.match(text)
+        if match:
+            try:
+                parsed = datetime.strptime(match.group("body"), "%a %Y-%m-%d %I:%M %p")
+                offset = timedelta(hours=int(match.group("oh")), minutes=int(match.group("om")))
+                sign = -1 if match.group("sign") == "-" else 1
+                parsed = parsed.replace(tzinfo=timezone(sign * offset))
+            except ValueError:
+                parsed = None
+    if parsed is None:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalise_time_fields(value):
+    """Walk a response body and emit every known time field as ISO 8601 UTC."""
+    if isinstance(value, dict):
+        return {
+            key: _iso_utc(item) if key in TIME_FIELDS and item is not None else _normalise_time_fields(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalise_time_fields(item) for item in value]
+    return value
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "ledger_generated_at": ledger().get("generated_at")}
+    return _normalise_time_fields({"ok": True, "ledger_generated_at": ledger().get("generated_at")})
 
 
 @app.get("/v1/coverage")
@@ -109,7 +169,7 @@ def coverage():
     reals = real_attestations()
     registries = Counter(a.get("source_registry") or "unknown" for a in reals)
     published = [a.get("published_at") for a in reals if a.get("published_at")]
-    return {
+    return _normalise_time_fields({
         "ledger_generated_at": ledger().get("generated_at"),
         "registries": [
             {"registry": name, "cards": count} for name, count in sorted(registries.items())
@@ -119,7 +179,7 @@ def coverage():
         "fresh_checks_last_30d": 0,
         "newest_attestation": _iso_max(published),
         "oldest_attestation": _iso_min(published),
-    }
+    })
 
 
 @app.get("/v1/attestations/{attestation_id}")
@@ -129,7 +189,7 @@ def attestation_detail(attestation_id: str):
             if is_specimen(att):
                 # Specimens are excluded from every lookup: treat as unknown.
                 raise ApiError(404, "not_found", "Unknown attestation id.")
-            return att
+            return _normalise_time_fields(att)
     raise ApiError(404, "not_found", "Unknown attestation id.")
 
 
@@ -340,5 +400,5 @@ def verification(card_url: str = None, fresh: bool = False, check_id: str = None
     for key in keys:
         att = index.get(key)
         if att is not None:
-            return _verdict(att)
-    return _no_record(keys[0])
+            return _normalise_time_fields(_verdict(att))
+    return _normalise_time_fields(_no_record(keys[0]))
