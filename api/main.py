@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 
 LEDGER_PATH = Path(os.environ.get("LEDGER_PATH", "data/attestations.json"))
@@ -42,7 +43,7 @@ _CARD_SHA_CACHE = {}
 
 app = FastAPI(
     title="KubeAI Agent Assurance API",
-    version="0.2.0",
+    version="0.3.0",
     description="Verification lookup for A2A agent cards. Human testing stays a quoted service off this API.",
 )
 
@@ -103,6 +104,8 @@ def _now() -> datetime:
 # Every time field the API emits (5 Dec work order: ISO 8601 UTC only).
 TIME_FIELDS = {
     "ledger_generated_at",
+    "created_at",
+    "updated_at",
     "checked_at",
     "newest_attestation",
     "oldest_attestation",
@@ -402,3 +405,237 @@ def verification(card_url: str = None, fresh: bool = False, check_id: str = None
         if att is not None:
             return _normalise_time_fields(_verdict(att))
     return _normalise_time_fields(_no_record(keys[0]))
+
+
+# ---- M5: human testing on demand, o11 door (spec v0.4 section 4.5) ----
+
+HT_STATUSES = ("received", "quoted", "accepted", "declined", "scheduled", "completed")
+HT_OPEN_STATUSES = {"received", "quoted", "accepted", "scheduled"}
+HT_OPEN_LIMIT = 5
+HT_QUOTES_INBOX = os.environ.get("HT_QUOTES_INBOX", "quotes@kubeai.info")
+HT_FROM_EMAIL = os.environ.get("HT_FROM_EMAIL", "quotes@kubeai.info")
+RESEND_URL = "https://api.resend.com/emails"
+
+
+class HumanTestIn(BaseModel):
+    """POST /v1/human-tests body (spec v0.4 section 4.5). No price field exists."""
+
+    card_url: str
+    claims: list[str] = []
+    deadline: str | None = None
+    contact: str
+
+
+def _ht_store() -> tuple[str, dict]:
+    """Read the human-test request store.
+
+    Cloud Run persists to a GCS object (ADC, HT_STORE_GCS_BUCKET); without the
+    bucket env a JSON file is used (dev and tests). Returns (mode, state).
+    """
+    bucket = os.environ.get("HT_STORE_GCS_BUCKET")
+    if bucket:
+        from google.cloud import storage  # imported lazily; ADC on Cloud Run
+
+        blob = storage.Client().bucket(bucket).blob(os.environ.get("HT_STORE_GCS_OBJECT", "human-tests.json"))
+        try:
+            return "gcs", json.loads(blob.download_as_text())
+        except Exception:
+            return "gcs", {"requests": []}
+    path = Path(os.environ.get("HT_STORE_PATH", "data/human-tests.json"))
+    try:
+        return "file", json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "file", {"requests": []}
+
+
+def _ht_store_save(mode: str, state: dict) -> None:
+    bucket = os.environ.get("HT_STORE_GCS_BUCKET")
+    payload = json.dumps(state, indent=1)
+    if bucket and mode == "gcs":
+        from google.cloud import storage
+
+        blob = storage.Client().bucket(bucket).blob(os.environ.get("HT_STORE_GCS_OBJECT", "human-tests.json"))
+        blob.upload_from_string(payload, content_type="application/json")
+        return
+    Path(os.environ.get("HT_STORE_PATH", "data/human-tests.json")).write_text(payload, encoding="utf-8")
+
+
+def _ht_next_request_id(state: dict) -> str:
+    year = datetime.now(timezone.utc).year
+    used = [r["request_id"] for r in state.get("requests", []) if str(r["request_id"]).startswith(f"ht-{year}-")]
+    n = max((int(x.rsplit("-", 1)[-1]) for x in used), default=0) + 1
+    return f"ht-{year}-{n:04d}"
+
+
+def _ht_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ht_send_email(to: str, subject: str, text: str) -> str:
+    """Deliver via Resend; when no API key is configured the send is queued,
+    never silently dropped (the store records the outcome)."""
+    key = os.environ.get("RESEND_API_KEY")
+    if not key:
+        return "queued:no_api_key"
+    try:
+        response = httpx.post(
+            RESEND_URL,
+            json={"from": HT_FROM_EMAIL, "to": [to], "subject": subject, "text": text},
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=10.0,
+        )
+    except Exception:
+        return "queued:send_failed"
+    return "sent" if response.status_code in (200, 202) else f"queued:resend_{response.status_code}"
+
+
+def _ht_request_email(record: dict) -> str:
+    lines = [
+        "New human-testing request.",
+        "",
+        f"request_id: {record['request_id']}",
+        f"card_url: {record['card_url']}",
+        f"contact: {record['contact']}",
+        f"deadline: {record.get('deadline') or 'not given'}",
+        "claims:",
+    ]
+    lines += [f"- {c}" for c in (record.get("claims") or ["none supplied"])]
+    return "\n".join(lines)
+
+
+def _verify_admin_token(token: str, audience: str):
+    """Verify a Google-signed ID token (service-account caller, in code per the
+    work order: the service skips the Cloud Run invoker check, so the admin
+    route is protected here, not by IAM)."""
+    import jwt  # PyJWT, lazy
+
+    jwks = jwt.PyJWKClient("https://www.googleapis.com/oauth2/v3/certs")
+    signing_key = jwks.get_signing_key_from_jwt(token)
+    return jwt.decode(token, signing_key.key, algorithms=["RS256"], audience=audience)
+
+
+def _ht_require_admin(request: Request) -> None:
+    auth = request.headers.get("authorization", "")
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not token:
+        raise ApiError(401, "unauthorized", "Admin route requires a service-account ID token.")
+    invoker = os.environ.get("ADMIN_INVOKER_EMAIL")
+    if not invoker:
+        raise ApiError(401, "admin_not_configured", "ADMIN_INVOKER_EMAIL is not configured.")
+    audience = os.environ.get("ADMIN_AUDIENCE") or f"{request.url.scheme}://{request.url.netloc}"
+    try:
+        claims = _verify_admin_token(token, audience)
+    except Exception:
+        raise ApiError(401, "unauthorized", "ID token failed verification.")
+    if claims.get("email") != invoker or not claims.get("email_verified", True):
+        raise ApiError(401, "unauthorized", "ID token is not the admin invoker.")
+
+
+@app.post("/v1/human-tests", status_code=201)
+def create_human_test(body: HumanTestIn):
+    card_url = normalise_card_url(body.card_url, resolve_to_well_known=False)
+    parts = urlsplit(card_url)
+    if parts.scheme != "https":
+        raise ApiError(400, "invalid_request", "card_url must be https.")
+    contact = body.contact.strip().lower()
+    if "@" not in contact or " " in contact:
+        raise ApiError(400, "invalid_request", "contact must be an email address.")
+    # A card whose check_failed is still accepted: no card fetch here by design.
+    mode, state = _ht_store()
+    existing = state.get("requests", [])
+    if sum(1 for r in existing if r.get("contact") == contact and r.get("status") in HT_OPEN_STATUSES) >= HT_OPEN_LIMIT:
+        raise ApiError(429, "too_many_open_requests", f"At most {HT_OPEN_LIMIT} open requests per caller.")
+    record = {
+        "request_id": _ht_next_request_id(state),
+        "created_at": _ht_now_iso(),
+        "updated_at": _ht_now_iso(),
+        "card_url": card_url,
+        "claims": list(body.claims or []),
+        "deadline": (body.deadline or "").strip() or None,
+        "contact": contact,
+        "status": "received",
+        "history": [{"at": _ht_now_iso(), "status": "received", "by": "api"}],
+        "email_to_quotes": None,
+        "attestation_id": None,
+    }
+    existing.append(record)
+    state["requests"] = existing
+    _ht_store_save(mode, state)
+    record["email_to_quotes"] = _ht_send_email(
+        HT_QUOTES_INBOX,
+        f"Human-testing request {record['request_id']}",
+        _ht_request_email(record),
+    )
+    _ht_store_save(mode, state)
+    return {"request_id": record["request_id"], "status": record["status"]}
+
+
+@app.get("/v1/human-tests/{request_id}")
+def get_human_test(request_id: str):
+    _, state = _ht_store()
+    for record in state.get("requests", []):
+        if record.get("request_id") == request_id:
+            out = {
+                "request_id": record["request_id"],
+                "status": record["status"],
+                "created_at": record.get("created_at"),
+            }
+            if record["status"] == "completed":
+                out["attestation_id"] = record.get("attestation_id")
+            return out
+    raise ApiError(404, "not_found", "Unknown human-test request id.")
+
+
+@app.post("/v1/admin/human-tests/{request_id}/status")
+async def admin_set_status(request_id: str, request: Request):
+    _ht_require_admin(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        raise ApiError(400, "invalid_request", "Body must be JSON.")
+    status = str(payload.get("status") or "")
+    if status not in HT_STATUSES:
+        raise ApiError(400, "invalid_request", f"status must be one of: {', '.join(HT_STATUSES)}.")
+    quote_url = (str(payload.get("quote_url") or "").strip() or None)
+    if status == "quoted" and not quote_url:
+        raise ApiError(400, "invalid_request", "quoted needs quote_url.")
+    attestation_id = (str(payload.get("attestation_id") or "").strip() or None)
+    if status == "completed" and not attestation_id:
+        raise ApiError(400, "invalid_request", "completed needs attestation_id.")
+    mode, state = _ht_store()
+    for record in state.get("requests", []):
+        if record.get("request_id") != request_id:
+            continue
+        stamp = _ht_now_iso()
+        record["status"] = status
+        record["updated_at"] = stamp
+        record.setdefault("history", []).append({"at": stamp, "status": status, "by": "admin"})
+        if quote_url:
+            record["quote_url"] = quote_url
+        if attestation_id:
+            record["attestation_id"] = attestation_id
+        _ht_store_save(mode, state)
+        # The quote goes to the caller's human by email; a link, never a price.
+        if status == "quoted":
+            record["email_to_contact"] = _ht_send_email(
+                record["contact"],
+                f"Your human-testing request {record['request_id']}: quoted",
+                "Your human-testing request has been quoted. "
+                f"Quote and next steps: {quote_url}\n"
+                f"Request reference: {record['request_id']}",
+            )
+        if status == "completed":
+            record["email_to_contact"] = _ht_send_email(
+                record["contact"],
+                f"Human testing complete for {record['request_id']}",
+                "Human testing for your request is complete. "
+                f"Attestation: {ATTESTATION_URL_BASE}{attestation_id}",
+            )
+        _ht_store_save(mode, state)
+        return _normalise_time_fields({
+            "request_id": record["request_id"],
+            "status": record["status"],
+            "updated_at": stamp,
+            "attestation_id": record.get("attestation_id"),
+        })
+    raise ApiError(404, "not_found", "Unknown human-test request id.")
