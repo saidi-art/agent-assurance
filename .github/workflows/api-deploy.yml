@@ -26,4 +26,4 @@ jobs:
             --allow-unauthenticated \
             --max-instances 2 \
             --timeout 30 \
-            --set-env-vars LEDGER_PATH=/app/data/attestations.json
+            --update-env-vars LEDGER_PATH=/app/data/attestations.json
