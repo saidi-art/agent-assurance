@@ -1,5 +1,5 @@
-def test_healthz(client):
-    r = client.get("/healthz")
+def test_health(client):
+    r = client.get("/health")
     assert r.status_code == 200
     assert r.json() == {"ok": True, "ledger_generated_at": "2026-12-01T10:00:00Z"}
 
@@ -36,6 +36,6 @@ def test_specimens_never_resolve(client):
 
 
 def test_no_price_strings_in_any_response(client):
-    for url in ("/healthz", "/v1/coverage", "/v1/attestations/att-real-1"):
+    for url in ("/health", "/v1/coverage", "/v1/attestations/att-real-1"):
         body = client.get(url).text.lower()
         assert "usd" not in body and "price" not in body and "€" not in body

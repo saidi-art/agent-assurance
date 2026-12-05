@@ -99,8 +99,8 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-@app.get("/healthz")
-def healthz():
+@app.get("/health")
+def health():
     return {"ok": True, "ledger_generated_at": ledger().get("generated_at")}
 
 
