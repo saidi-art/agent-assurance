@@ -525,8 +525,9 @@ def _ht_require_admin(request: Request) -> None:
     audience = os.environ.get("ADMIN_AUDIENCE") or f"{request.url.scheme}://{request.url.netloc}"
     try:
         claims = _verify_admin_token(token, audience)
-    except Exception:
-        raise ApiError(401, "unauthorized", "ID token failed verification.")
+    except Exception as exc:  # temporary debug: surface the real cause, revert after
+        print(f"admin token verify failed: {type(exc).__name__}: {exc}", flush=True)
+        raise ApiError(401, "unauthorized", f"ID token failed verification: {type(exc).__name__}: {exc}")
     if claims.get("email") != invoker or not claims.get("email_verified", True):
         raise ApiError(401, "unauthorized", "ID token is not the admin invoker.")
 
