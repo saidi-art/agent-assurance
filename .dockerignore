@@ -1,0 +1,6 @@
+site/
+docs/
+scripts/
+.git/
+.github/
+api/tests/
