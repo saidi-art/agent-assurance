@@ -34,6 +34,21 @@ docs/
   deploy.yml           # build + deploy to GitHub Pages
 ```
 
+## API notes
+
+**Time fields are ISO 8601 UTC.** Every time field the API emits
+(`ledger_generated_at`, `checked_at`, `newest_attestation`,
+`oldest_attestation`, `expires_at`, `published_at`) is ISO 8601 in UTC
+(`2026-11-21T18:06:00Z`), whatever the ledger itself holds. A guard test
+fails the build on any non-ISO time field.
+
+**`card_changed_since_check`: null means "not recorded".** The field is
+`null` on every card today because the ledger has no `card_sha256` recorded
+yet. Null always means the change cannot be determined ("not recorded"),
+never "unchanged"; a guess is never returned. Once the checker records card
+hashes (M2b/M3), it becomes a true/false comparison of the live card against
+the hash recorded at check time.
+
 ## Build and deploy
 
 Every merge to `main` runs `.github/workflows/deploy.yml`:
