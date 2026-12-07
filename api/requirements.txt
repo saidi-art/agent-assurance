@@ -3,3 +3,4 @@ uvicorn==0.34.0
 httpx==0.28.1
 google-cloud-storage==2.18.2
 PyJWT[crypto]==2.9.0
+cryptography==44.0.2

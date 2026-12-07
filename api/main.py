@@ -24,6 +24,11 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 
+try:
+    from . import signing  # package context: the container runs api.main:app
+except ImportError:  # flat context: the test suite imports main from api/
+    import signing
+
 LEDGER_PATH = Path(os.environ.get("LEDGER_PATH", "data/attestations.json"))
 
 # Live ledger shared with the checker (Hark's M2b loop-close, 7 Dec). The
@@ -55,7 +60,7 @@ _CARD_SHA_CACHE = {}
 
 app = FastAPI(
     title="KubeAI Agent Assurance API",
-    version="0.3.0",
+    version="0.4.0",
     description="Verification lookup for A2A agent cards. Human testing stays a quoted service off this API.",
 )
 
@@ -205,6 +210,19 @@ def _normalise_time_fields(value):
     return value
 
 
+@app.get("/.well-known/jwks.json")
+def jwks_endpoint():
+    """The public half of the signing key (spec v0.4 section 4.6).
+
+    404 while no signing key is configured, so a deploy is safe before
+    the secret exists and verifiers never meet an empty key set.
+    """
+    doc = signing.jwks()
+    if doc is None:
+        raise ApiError(404, "not_found", "No signing key is configured.")
+    return JSONResponse(content=doc, headers={"Cache-Control": "public, max-age=300"})
+
+
 @app.get("/health")
 def health():
     return _normalise_time_fields({
@@ -252,8 +270,23 @@ def attestation_detail(attestation_id: str):
             if is_specimen(att):
                 # Specimens are excluded from every lookup: treat as unknown.
                 raise ApiError(404, "not_found", "Unknown attestation id.")
+            if att.get("signature") is None:
+                # Pre-M2c records stay readable, unsigned, never backfilled
+                # (Hark's M2c build order); signed records serve as stored.
+                att = _augment_unsigned(att)
             return _normalise_time_fields(att)
     raise ApiError(404, "not_found", "Unknown attestation id.")
+
+
+def _augment_unsigned(att: dict) -> dict:
+    """Derived verdict fields for a record that predates signing."""
+    out = dict(att)
+    out.setdefault("observed_not_endorsed", True)
+    out.setdefault("contest_url", signing.CONTEST_URL)
+    if "expires_at" not in out:
+        out["expires_at"] = signing.expiry_of(out.get("published_at"))
+    out["signature"] = out.get("signature")
+    return out
 
 
 # ---- M2: cached verification lookup (spec v0.3 sections 3, 4.1, 7) ----
@@ -406,6 +439,7 @@ def _no_record(card_url: str) -> dict:
         "assurance_level": LEVEL_NONE,
         "definition": DEFINITION_URL,
         "human_test_request_url": HUMAN_TEST_REQUEST_URL,
+        "contest_url": signing.CONTEST_URL,
     }
 
 
@@ -426,7 +460,7 @@ def _verdict(att: dict) -> dict:
             pass
     summary_in = att.get("summary") or {}
     check_types = _check_type_counts(att)
-    return {
+    verdict = {
         "card_url": card_url,
         "status": "checked",
         "source": "ledger",
@@ -444,9 +478,20 @@ def _verdict(att: dict) -> dict:
         "assurance_level": _assurance_level(att),
         "self_assessment": _is_self_assessment(att),
         "card_changed_since_check": _card_changed_since_check(att, card_url),
+        "observed_not_endorsed": True,
+        "expires_at": signing.expiry_of(checked_at),
+        "contest_url": signing.CONTEST_URL,
         "definition": DEFINITION_URL,
         "human_test_request_url": HUMAN_TEST_REQUEST_URL,
     }
+    # A completed human-test request links its attestation to the card it
+    # tested (Hark's M2c addition): when that attestation is a real,
+    # human-checked record, the card's verdict is human tested even if its
+    # newest attestation is automated-only. A specimen link changes nothing.
+    if verdict["assurance_level"] != "human_tested" and card_url in _human_tested_cards():
+        verdict["human_tested"] = True
+        verdict["assurance_level"] = "human_tested"
+    return verdict
 
 
 @app.get("/v1/verification")
@@ -465,6 +510,41 @@ def verification(card_url: str = None, fresh: bool = False, check_id: str = None
         if att is not None:
             return _normalise_time_fields(_verdict(att))
     return _normalise_time_fields(_no_record(keys[0]))
+
+
+def _human_tested_cards() -> set:
+    """Cards whose verdict a completed human-test request upgrades.
+
+    A completed request's attestation_id resolves to a real (non-specimen)
+    attestation carrying human-type checks; the cache turns over with the
+    ledger's TTL so a fresh link is visible within the same minute.
+    """
+    stamp = time.time()
+    cached = _HT_UPGRADE_CACHE.get("cards")
+    if cached and stamp - cached[0] < LEDGER_GCS_TTL_SECONDS:
+        return cached[1]
+    _, state = _ht_store()
+    by_id = {a.get("attestation_id"): a for a in ledger().get("attestations", [])}
+    cards: set = set()
+    for record in state.get("requests", []):
+        if record.get("status") != "completed":
+            continue
+        linked = by_id.get(record.get("attestation_id"))
+        if linked is None or is_specimen(linked):
+            continue
+        if not any(c.get("check_type") == "human" for c in linked.get("claims") or []):
+            continue
+        card = (linked.get("agent") or {}).get("card_url")
+        if card:
+            try:
+                cards.add(normalise_card_url(card, resolve_to_well_known=False))
+            except (ApiError, ValueError):
+                continue
+    _HT_UPGRADE_CACHE["cards"] = (stamp, cards)
+    return cards
+
+
+_HT_UPGRADE_CACHE: dict[str, tuple[float, set]] = {}
 
 
 # ---- M5: human testing on demand, o11 door (spec v0.4 section 4.5) ----
