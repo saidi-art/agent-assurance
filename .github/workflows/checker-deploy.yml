@@ -17,6 +17,8 @@ jobs:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
+      - name: Bundle the repo ledger as the checker's seed
+        run: cp data/attestations.json checker/seed_attestations.json
       - name: Build and deploy to Cloud Run (private service)
         run: |
           gcloud run deploy assurance-checker \
@@ -26,4 +28,5 @@ jobs:
             --no-allow-unauthenticated \
             --ingress=internal \
             --max-instances 2 \
-            --timeout 30
+            --timeout 30 \
+            --set-env-vars LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json

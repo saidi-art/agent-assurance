@@ -1,7 +1,7 @@
 def test_health(client):
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "ledger_generated_at": "2026-12-01T10:00:00Z"}
+    assert r.json() == {"ok": True, "ledger_generated_at": "2026-12-01T10:00:00Z", "ledger_source": "file"}
 
 
 def test_coverage_excludes_specimens(client):

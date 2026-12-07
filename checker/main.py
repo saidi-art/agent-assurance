@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -41,6 +42,124 @@ REQUIRED_CARD_FIELDS = (
     "defaultOutputModes",
     "skills",
 )
+
+# ---- Shared ledger store (loop-close, 7 Dec) ----
+# One GCS object, same shape as data/attestations.json, is the live ledger
+# the lookup API reads: each /check result lands there with no manual step.
+# First write seeds the object from the bundled repo ledger, so ids keep the
+# att-YYYY-NNNN scheme and the two sides never run different schemes.
+LEDGER_GCS_BUCKET = os.environ.get("LEDGER_GCS_BUCKET")
+LEDGER_GCS_OBJECT = os.environ.get("LEDGER_GCS_OBJECT", "attestations.json")
+SEED_LEDGER_PATH = os.environ.get("SEED_LEDGER_PATH", "seed_attestations.json")
+STORE_RETRIES = 3
+
+
+class StoreError(Exception):
+    """The shared ledger could not be written after all retries."""
+
+
+def _empty_ledger() -> dict:
+    return {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "attestations": [],
+    }
+
+
+def _seed_ledger() -> dict:
+    """The repo ledger bundled at deploy time: the store's bootstrap copy."""
+    try:
+        with open(SEED_LEDGER_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data.get("attestations"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return _empty_ledger()
+
+
+def _next_attestation_id(state: dict, year: int) -> str:
+    """Next att-YYYY-NNNN after every id the store and seed already hold."""
+    numbers = []
+    for att in state.get("attestations", []):
+        match = re.fullmatch(r"att-\d{4}-(\d{4})", str(att.get("attestation_id") or ""))
+        if match:
+            numbers.append(int(match.group(1)))
+    return f"att-{year}-{max(numbers, default=0) + 1:04d}"
+
+
+class LedgerStore:
+    """GCS-backed shared ledger; local-file mode serves tests and dry runs."""
+
+    def __init__(
+        self,
+        bucket: str | None = None,
+        object_name: str | None = None,
+        local_path: str | None = None,
+    ):
+        self.bucket = bucket
+        self.object_name = object_name or "attestations.json"
+        self.local_path = local_path
+
+    def load(self) -> tuple[dict, int | None]:
+        """(state, generation). generation None means local mode or new object."""
+        if self.local_path:
+            try:
+                with open(self.local_path, encoding="utf-8") as fh:
+                    return json.load(fh), None
+            except (OSError, ValueError):
+                return _seed_ledger(), None
+        from google.api_core.exceptions import NotFound
+        from google.cloud import storage  # imported here so tests need no GCS
+
+        blob = storage.Client().bucket(self.bucket).blob(self.object_name)
+        try:
+            blob.reload()
+        except NotFound:
+            return _seed_ledger(), None
+        return json.loads(blob.download_as_bytes()), blob.generation
+
+    def save(self, state: dict, generation: int | None) -> None:
+        payload = json.dumps(state, ensure_ascii=False)
+        if self.local_path:
+            with open(self.local_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            return
+        from google.cloud import storage
+
+        blob = storage.Client().bucket(self.bucket).blob(self.object_name)
+        blob.upload_from_string(
+            payload,
+            content_type="application/json",
+            if_generation_match=generation,
+        )
+
+    def append(self, attestation: dict) -> dict:
+        """Assign the next att-YYYY-NNNN id and persist the record, retrying
+        on concurrent writes. Returns the stored record."""
+        year = datetime.now(timezone.utc).year
+        last_error: Exception | None = None
+        for _ in range(STORE_RETRIES):
+            try:
+                state, generation = self.load()
+                record = dict(attestation)
+                record["attestation_id"] = _next_attestation_id(state, year)
+                state.setdefault("attestations", []).append(record)
+                state["generated_at"] = datetime.now(timezone.utc).isoformat()
+                self.save(state, generation)
+                return record
+            except Exception as exc:  # concurrent write or transient store error
+                last_error = exc
+        raise StoreError(str(last_error))
+
+
+def get_store() -> LedgerStore | None:
+    """The shared store when configured; None keeps the stateless behaviour."""
+    bucket = os.environ.get("LEDGER_GCS_BUCKET")
+    if bucket:
+        return LedgerStore(bucket=bucket, object_name=os.environ.get("LEDGER_GCS_OBJECT", "attestations.json"))
+    return None
+
 
 app = FastAPI(title="KubeAI Agent Assurance checker", version="1.0.0")
 
@@ -243,6 +362,8 @@ def grade(
     attestation = {
         "attestation_id": att_id,
         "published_at": now.isoformat(),
+        "source": "checker",
+        "self_assessment": host == "kubeai.info" or host.endswith(".kubeai.info"),
         "source_registry": source_registry,
         "agent": agent,
         "summary": {
@@ -283,7 +404,7 @@ def check(payload: CheckIn) -> dict:
         fetch_error = type(exc).__name__
     declared_url = (card or {}).get("url") if isinstance(card, dict) else None
     probe_result = probe(declared_url) if fetch_error is None and isinstance(declared_url, str) and declared_url else None
-    return grade(
+    attestation = grade(
         card_url=card_url,
         card_body=card_body,
         card=card,
@@ -292,3 +413,12 @@ def check(payload: CheckIn) -> dict:
         registry_entry_url=payload.registry_entry_url,
         source_registry=payload.source_registry,
     )
+    store = get_store()
+    if store is not None:
+        try:
+            attestation = store.append(attestation)
+        except StoreError:
+            # The result is real but never reached the shared ledger; say so
+            # instead of letting the caller assume it is published.
+            attestation["store_write"] = "failed"
+    return attestation
