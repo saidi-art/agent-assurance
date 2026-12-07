@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -24,6 +25,17 @@ from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 
 LEDGER_PATH = Path(os.environ.get("LEDGER_PATH", "data/attestations.json"))
+
+# Live ledger shared with the checker (Hark's M2b loop-close, 7 Dec). The
+# checker writes each /check result to this GCS object; the API reads it
+# with a small TTL cache so /v1/verification picks a fresh check up within
+# a minute without a bucket read on every request. Any read failure falls
+# back to the bundled repo ledger and is retried after the TTL: a failed
+# read is never cached as a result.
+LEDGER_GCS_BUCKET = os.environ.get("LEDGER_GCS_BUCKET")
+LEDGER_GCS_OBJECT = os.environ.get("LEDGER_GCS_OBJECT", "attestations.json")
+LEDGER_GCS_TTL_SECONDS = 15.0
+_GCS_LEDGER_CACHE: dict[str, tuple[float, dict]] = {}
 
 # M2 constants (spec v0.3, sections 3 and 4.1)
 WELL_KNOWN_PATH = "/.well-known/agent-card.json"
@@ -76,7 +88,38 @@ def _ledger_cached(stamp: float) -> dict:
         return json.load(fh)
 
 
+def _gcs_ledger() -> dict | None:
+    if not LEDGER_GCS_BUCKET:
+        return None
+    stamp = time.time()
+    cached = _GCS_LEDGER_CACHE.get("ledger")
+    if cached and stamp - cached[0] < LEDGER_GCS_TTL_SECONDS:
+        return cached[1]
+    try:
+        from google.cloud import storage
+
+        body = (
+            storage.Client()
+            .bucket(LEDGER_GCS_BUCKET)
+            .blob(LEDGER_GCS_OBJECT)
+            .download_as_bytes()
+        )
+        data = json.loads(body)
+        if not isinstance(data.get("attestations"), list):
+            return None
+    except Exception:
+        return None
+    _GCS_LEDGER_CACHE["ledger"] = (stamp, data)
+    return data
+
+
 def ledger() -> dict:
+    try:
+        live = _gcs_ledger()
+    except Exception:
+        live = None
+    if live is not None:
+        return live
     return _ledger_cached(_mtime(LEDGER_PATH))
 
 
@@ -164,7 +207,25 @@ def _normalise_time_fields(value):
 
 @app.get("/health")
 def health():
-    return _normalise_time_fields({"ok": True, "ledger_generated_at": ledger().get("generated_at")})
+    return _normalise_time_fields({
+        "ok": True,
+        "ledger_generated_at": ledger().get("generated_at"),
+        "ledger_source": "gcs" if _gcs_ledger() is not None else "file",
+    })
+
+
+def _fresh_checks_last_30d(atts: list) -> int:
+    """On-demand checker results (source: checker) inside 30 days.
+
+    Batch-imported ledger history is not a fresh check, so only records the
+    checker wrote to the shared store count (Hark's loop-close, 7 Dec).
+    """
+    cutoff = (_now() - timedelta(days=30)).isoformat()
+    return sum(
+        1
+        for a in atts
+        if a.get("source") == "checker" and (a.get("published_at") or "") >= cutoff
+    )
 
 
 @app.get("/v1/coverage")
@@ -178,8 +239,7 @@ def coverage():
             {"registry": name, "cards": count} for name, count in sorted(registries.items())
         ],
         "cards_total": len(reals),
-        # No on-demand check store exists before M3, so the honest value is 0.
-        "fresh_checks_last_30d": 0,
+        "fresh_checks_last_30d": _fresh_checks_last_30d(reals),
         "newest_attestation": _iso_max(published),
         "oldest_attestation": _iso_min(published),
     })

@@ -26,4 +26,4 @@ jobs:
             --allow-unauthenticated \
             --max-instances 2 \
             --timeout 30 \
-            --update-env-vars LEDGER_PATH=/app/data/attestations.json
+            --update-env-vars LEDGER_PATH=/app/data/attestations.json,LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json
