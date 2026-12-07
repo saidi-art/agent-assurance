@@ -112,3 +112,19 @@ After the records propagate:
 - No secrets in the repo; configuration via CI variables only.
 - Site copy is supplied with each task - never improvised.
 - PRs merge only after Fo's review.
+
+## Signed attestations (M2c)
+
+Checker-written attestations carry a detached Ed25519 JWS over their
+RFC 8785 canonical JSON (key id in the JWS header). The public half is
+published at https://assurance.kubeai.info/.well-known/jwks.json, and
+records without a signature (pre-M2c history) stay readable with
+signature null. Verify offline:
+
+    python3 tools/verify.py RECORD.json --jwks https://assurance.kubeai.info/.well-known/jwks.json
+
+The private key lives in Secret Manager (assurance-signing-key, read by
+both service accounts via SIGNING_PRIVATE_KEY); services without it
+degrade to unsigned output, so deploys are safe before the key exists.
+api/signing.py and checker/signing.py are byte-identical copies, kept in
+step by a test in each suite; tools/verify.py uses the checker copy.

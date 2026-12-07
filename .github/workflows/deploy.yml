@@ -55,6 +55,18 @@ jobs:
         if: ${{ inputs.rollback_run_id == '' }}
         run: node scripts/build.mjs dist data/attestations.json
 
+      - name: Snapshot the signing JWKS from the live API
+        if: ${{ inputs.rollback_run_id == '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/.well-known
+          if curl -fsS --max-time 10 https://api.assurance.kubeai.info/.well-known/jwks.json -o dist/.well-known/jwks.json; then
+            echo "JWKS snapshotted from the live API"
+          else
+            rm -f dist/.well-known/jwks.json
+            echo "No live JWKS yet (signing key not configured); the site stays 404 until the next deploy after the key exists"
+          fi
+
       - name: Upload build artifact (rollback source)
         if: ${{ inputs.rollback_run_id == '' }}
         uses: actions/upload-artifact@v4

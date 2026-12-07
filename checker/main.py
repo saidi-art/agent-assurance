@@ -27,6 +27,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+try:
+    from . import signing  # package context: tests import checker.main
+except ImportError:  # flat context: uvicorn main:app in the container
+    import signing
+
 WELL_KNOWN = "/.well-known/agent-card.json"
 FETCH_TIMEOUT = 10.0
 PROBE_TIMEOUT = 5.0
@@ -144,6 +149,7 @@ class LedgerStore:
                 state, generation = self.load()
                 record = dict(attestation)
                 record["attestation_id"] = _next_attestation_id(state, year)
+                record = signing.sign_record(record)
                 state.setdefault("attestations", []).append(record)
                 state["generated_at"] = datetime.now(timezone.utc).isoformat()
                 self.save(state, generation)
@@ -359,11 +365,17 @@ def grade(
     if card_sha is not None:
         agent["card_sha256"] = card_sha
 
+    # published_at is emitted in the exact ISO 8601 UTC form the lookup API
+    # serves, so a signed record verifies byte-for-byte after normalisation.
+    published = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     attestation = {
         "attestation_id": att_id,
-        "published_at": now.isoformat(),
+        "published_at": published,
         "source": "checker",
         "self_assessment": host == "kubeai.info" or host.endswith(".kubeai.info"),
+        "observed_not_endorsed": True,
+        "contest_url": signing.CONTEST_URL,
+        "expires_at": signing.expiry_of(published),
         "source_registry": source_registry,
         "agent": agent,
         "summary": {
@@ -376,6 +388,7 @@ def grade(
         "claims": claims,
         "check_status": "check_failed" if check_failed else "graded",
         "check_detail": fetch_error if check_failed else "",
+        "signature": None,
     }
     return attestation
 
