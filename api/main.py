@@ -466,6 +466,7 @@ def _verdict(att: dict) -> dict:
         "source": "ledger",
         "attestation_id": att.get("attestation_id"),
         "attestation_url": ATTESTATION_URL_BASE + str(att.get("attestation_id")),
+        "signature": att.get("signature"),
         "checked_at": checked_at,
         "age_days": age_days,
         "stale": stale,
