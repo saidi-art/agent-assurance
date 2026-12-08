@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -36,7 +38,7 @@ WELL_KNOWN = "/.well-known/agent-card.json"
 FETCH_TIMEOUT = 10.0
 PROBE_TIMEOUT = 5.0
 MAX_CARD_BYTES = 1_000_000
-UA = "KubeAI-Agent-Assurance-checker/1.0"
+UA = "KubeAI-Assurance-Checker/1.0 (+https://assurance.kubeai.info/how-it-works)"
 REQUIRED_CARD_FIELDS = (
     "name",
     "description",
@@ -57,6 +59,7 @@ LEDGER_GCS_BUCKET = os.environ.get("LEDGER_GCS_BUCKET")
 LEDGER_GCS_OBJECT = os.environ.get("LEDGER_GCS_OBJECT", "attestations.json")
 SEED_LEDGER_PATH = os.environ.get("SEED_LEDGER_PATH", "seed_attestations.json")
 STORE_RETRIES = 3
+PERSIST_BACKOFF_SECONDS = 0.25
 
 
 class StoreError(Exception):
@@ -144,7 +147,7 @@ class LedgerStore:
         on concurrent writes. Returns the stored record."""
         year = datetime.now(timezone.utc).year
         last_error: Exception | None = None
-        for _ in range(STORE_RETRIES):
+        for attempt in range(1, STORE_RETRIES + 1):
             try:
                 state, generation = self.load()
                 record = dict(attestation)
@@ -156,6 +159,14 @@ class LedgerStore:
                 return record
             except Exception as exc:  # concurrent write or transient store error
                 last_error = exc
+                logger.warning(
+                    "ledger persist attempt %d/%d failed: %s", attempt, STORE_RETRIES, exc
+                )
+                if attempt < STORE_RETRIES:
+                    time.sleep(min(PERSIST_BACKOFF_SECONDS * 2 ** (attempt - 1), 2.0))
+        logger.error(
+            "ledger persist FAILED after %d attempts: %s", STORE_RETRIES, last_error
+        )
         raise StoreError(str(last_error))
 
 
@@ -168,6 +179,7 @@ def get_store() -> LedgerStore | None:
 
 
 app = FastAPI(title="KubeAI Agent Assurance checker", version="1.0.0")
+logger = logging.getLogger(__name__)
 
 
 class ApiError(Exception):
@@ -398,9 +410,7 @@ def health():
     return {"ok": True}
 
 
-@app.post("/check")
-def check(payload: CheckIn) -> dict:
-    card_url = normalise_card_url(payload.card_url)
+def _check_card(card_url: str, registry_entry_url: str | None, source_registry: str | None) -> dict:
     card_body: bytes | None = None
     card: dict | None = None
     fetch_error: str | None = None
@@ -417,21 +427,115 @@ def check(payload: CheckIn) -> dict:
         fetch_error = type(exc).__name__
     declared_url = (card or {}).get("url") if isinstance(card, dict) else None
     probe_result = probe(declared_url) if fetch_error is None and isinstance(declared_url, str) and declared_url else None
-    attestation = grade(
+    return grade(
         card_url=card_url,
         card_body=card_body,
         card=card,
         fetch_error=fetch_error,
         probe_result=probe_result,
-        registry_entry_url=payload.registry_entry_url,
-        source_registry=payload.source_registry,
+        registry_entry_url=registry_entry_url,
+        source_registry=source_registry,
     )
+
+
+def _store_result(attestation: dict) -> dict:
+    """Persist a graded attestation to the shared ledger when configured.
+
+    A failed persist keeps the real result but flags it (store_write: failed)
+    so no caller can mistake it for published; the failure is logged loudly.
+    """
     store = get_store()
     if store is not None:
         try:
             attestation = store.append(attestation)
         except StoreError:
+            logger.error(
+                "store_write FAILED; result not published for %s",
+                (attestation.get("agent") or {}).get("card_url"),
+            )
             # The result is real but never reached the shared ledger; say so
             # instead of letting the caller assume it is published.
             attestation["store_write"] = "failed"
     return attestation
+
+
+@app.post("/check")
+def check(payload: CheckIn) -> dict:
+    card_url = normalise_card_url(payload.card_url)
+    return _store_result(_check_card(card_url, payload.registry_entry_url, payload.source_registry))
+
+
+SWEEP_MAX_CARDS = 500
+SWEEP_INTER_CARD_SECONDS = 0.5
+
+
+class SweepIn(BaseModel):
+    max_cards: int = 40
+    max_age_days: int = 7
+    card_urls: list[str] | None = None
+
+
+@app.post("/sweep")
+def sweep(payload: SweepIn) -> dict:
+    """Re-check ledger cards whose latest check is older than max_age_days.
+
+    Built for the weekly Cloud Scheduler job (Hark, 9 Dec): every card whose
+    latest check is older than 7 days is re-checked and re-signed; history
+    rows stay untouched in the ledger. Cards are checked one at a time, well
+    under 2 requests per second overall and one at a time per host, per
+    Hark's rate rules. card_urls narrows the batch (used by the
+    registry-wide rollout); max_cards caps its size. The service request
+    timeout must cover the whole batch.
+    """
+    store = get_store()
+    if store is None:
+        raise ApiError(409, "store_not_configured", "Sweep needs the shared ledger store configured.")
+    state, _ = store.load()
+    latest: dict[str, dict] = {}
+    for a in state.get("attestations", []):
+        if a.get("specimen") is True:
+            continue
+        card_url = (a.get("agent") or {}).get("card_url") or a.get("card_url")
+        if not card_url:
+            continue
+        current = latest.get(card_url)
+        if current is None or (a.get("published_at") or "") >= (current.get("published_at") or ""):
+            latest[card_url] = a
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=max(0, payload.max_age_days))
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    targets = [c for c, a in latest.items() if (a.get("published_at") or "") < cutoff]
+    if payload.card_urls:
+        wanted = {normalise_card_url(u) for u in payload.card_urls if u}
+        targets = [c for c in targets if c in wanted]
+    targets.sort(key=lambda c: latest[c].get("published_at") or "")
+    targets = targets[: max(0, min(payload.max_cards, SWEEP_MAX_CARDS))]
+
+    counts = {"pass": 0, "fail": 0, "unreachable": 0, "store_write_failed": 0}
+    checked_ids: list[str] = []
+    for i, card_url in enumerate(targets):
+        if i:
+            time.sleep(SWEEP_INTER_CARD_SECONDS)
+        prior = latest[card_url]
+        result = _store_result(
+            _check_card(
+                card_url,
+                (prior.get("agent") or {}).get("registry_entry_url"),
+                prior.get("source_registry"),
+            )
+        )
+        checked_ids.append(result["attestation_id"])
+        if result.get("check_status") == "check_failed":
+            counts["unreachable"] += 1
+        elif result["summary"]["claims_fail"] > 0:
+            counts["fail"] += 1
+        else:
+            counts["pass"] += 1
+        if result.get("store_write") == "failed":
+            counts["store_write_failed"] += 1
+    return {
+        "requested": len(targets),
+        "checked": len(checked_ids),
+        **counts,
+        "attestation_ids": checked_ids,
+    }
