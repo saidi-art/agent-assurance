@@ -227,3 +227,42 @@ def test_full_ledger_done_criteria(live_client):
             continue
         r = live_client.get("/v1/verification", params={"card_url": card})
         assert r.json()["status"] == "no_record", card
+
+
+def test_verdict_signature_null_for_unsigned_record(client):
+    """Pre-M2c records carry no signature; the verdict still exposes the field."""
+    r = client.get("/v1/verification", params={"card_url": CARD})
+    assert r.status_code == 200
+    assert r.json()["signature"] is None
+
+
+def test_verdict_includes_signature_when_present(monkeypatch):
+    """M2c close-out: /v1/verification exposes the attestation's signature."""
+    ledger = {
+        "schema_version": 1,
+        "generated_at": "2026-12-01T10:00:00Z",
+        "attestations": [
+            {
+                "attestation_id": "att-real-1",
+                "published_at": "2026-11-20T10:00:00Z",
+                "source_registry": "a2aregistry.org",
+                "agent": {
+                    "name": "Real Agent",
+                    "card_url": CARD,
+                    "card_sha256": "0" * 64,
+                },
+                "summary": {"claims_total": 2, "claims_pass": 2, "claims_fail": 0, "claims_unverified": 0},
+                "claims": [
+                    {"id": "c1", "claim": "Answers a question", "check_type": "automated", "result": "pass"},
+                    {"id": "c2", "claim": "Returns valid data", "check_type": "automated", "result": "pass"},
+                ],
+                "signature": "eyJhbGciOiJFZERTQSJ9..c2ln",
+            }
+        ],
+    }
+    monkeypatch.setattr(main, "_ledger_cached", lambda stamp: ledger)
+    from fastapi.testclient import TestClient
+    c = TestClient(main.app)
+    r = c.get("/v1/verification", params={"card_url": CARD})
+    assert r.status_code == 200
+    assert r.json()["signature"] == "eyJhbGciOiJFZERTQSJ9..c2ln"
