@@ -246,17 +246,45 @@ def _fresh_checks_last_30d(atts: list) -> int:
     )
 
 
+def _card_url_of(att: dict) -> str | None:
+    card = (att.get("agent") or {}).get("card_url") or att.get("card_url")
+    return card or None
+
+
+def _latest_by_card(atts: list) -> list:
+    """One record per distinct card_url: the latest attestation for each card.
+
+    Re-checks append a new row for the same card, so raw rows would count the
+    same card twice in coverage. cards_total and the per-registry counts use
+    the latest attestation per card; the full history stays in the ledger
+    (Hark, 9 Dec).
+    """
+    latest: dict[str, dict] = {}
+    for a in atts:
+        card = _card_url_of(a)
+        if not card:
+            continue
+        current = latest.get(card)
+        if current is None or (a.get("published_at") or "", a.get("attestation_id") or "") >= (
+            current.get("published_at") or "",
+            current.get("attestation_id") or "",
+        ):
+            latest[card] = a
+    return list(latest.values())
+
+
 @app.get("/v1/coverage")
 def coverage():
     reals = real_attestations()
-    registries = Counter(a.get("source_registry") or "unknown" for a in reals)
-    published = [a.get("published_at") for a in reals if a.get("published_at")]
+    cards = _latest_by_card(reals)
+    registries = Counter(a.get("source_registry") or "unknown" for a in cards)
+    published = [a.get("published_at") for a in cards if a.get("published_at")]
     return _normalise_time_fields({
         "ledger_generated_at": ledger().get("generated_at"),
         "registries": [
             {"registry": name, "cards": count} for name, count in sorted(registries.items())
         ],
-        "cards_total": len(reals),
+        "cards_total": len(cards),
         "fresh_checks_last_30d": _fresh_checks_last_30d(reals),
         "newest_attestation": _iso_max(published),
         "oldest_attestation": _iso_min(published),
