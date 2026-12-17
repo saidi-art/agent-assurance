@@ -2,7 +2,7 @@ name: api-deploy
 on:
   push:
     branches: [main]
-    paths: ["api/**", "data/attestations.json", "Dockerfile"]
+    paths: ["api/**", "data/attestations.json", "Dockerfile", ".github/workflows/api-deploy.yml"]
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -31,4 +31,4 @@ jobs:
             --allow-unauthenticated \
             --max-instances 2 \
             --timeout 900 \
-            --update-env-vars LEDGER_PATH=/app/data/attestations.json,LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json,CHECKER_URL=${{ steps.checker.outputs.url }},SWEEP_TRIGGER_EMAILS=${COMPUTE_SA},${{ secrets.WIF_SERVICE_ACCOUNT }}
+            --update-env-vars LEDGER_PATH=/app/data/attestations.json,LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json,CHECKER_URL=${{ steps.checker.outputs.url }},SWEEP_TRIGGER_EMAILS="${COMPUTE_SA}\\,${{ secrets.WIF_SERVICE_ACCOUNT }}"
