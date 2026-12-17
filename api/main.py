@@ -809,3 +809,127 @@ async def admin_set_status(request_id: str, request: Request):
             "attestation_id": record.get("attestation_id"),
         })
     raise ApiError(404, "not_found", "Unknown human-test request id.")
+
+
+# ---- Scheduler sweep proxy (Hark's 17 Dec brief: one route, weekly job plus manual) ----
+
+CHECKER_URL = os.environ.get("CHECKER_URL", "").rstrip("/")
+SWEEP_TRIGGER_EMAILS = os.environ.get("SWEEP_TRIGGER_EMAILS", "")
+SWEEP_PROXY_TIMEOUT = float(os.environ.get("SWEEP_PROXY_TIMEOUT", "880"))
+SWEEP_DEFAULT_MAX_CARDS = int(os.environ.get("SWEEP_DEFAULT_MAX_CARDS", "40"))
+SWEEP_DEFAULT_MAX_AGE_DAYS = int(os.environ.get("SWEEP_DEFAULT_MAX_AGE_DAYS", "7"))
+
+
+class SweepIn(BaseModel):
+    """POST /internal/sweep body. Empty body runs the weekly defaults."""
+
+    max_cards: int | None = None
+    max_age_days: int | None = None
+
+
+def _allowed_sweep_callers() -> set:
+    """Emails of the service accounts allowed to trigger the sweep.
+
+    Both triggers authenticate with a Google ID token whose email claim must
+    be in this allowlist: the Cloud Scheduler job (compute service account)
+    and the manual GitHub Actions trigger (deploy service account).
+    """
+    return {e.strip().lower() for e in SWEEP_TRIGGER_EMAILS.split(",") if e.strip()}
+
+
+def _checker_id_token(audience: str) -> str:
+    """ID token for the API's own service account, used to invoke the checker."""
+    import google.auth.transport.requests  # lazy; ADC on Cloud Run
+
+    credentials, project = google.auth.default()
+    auth_req = google.auth.transport.requests.Request()
+    credentials.refresh(auth_req)
+    token = google.auth.transport.requests._helpers._apply_auth_header
+    # google-auth's id_token helper keeps this off the stable surface, so mint
+    # the token through the metadata-consistent path:
+    import google.oauth2.id_token as _id_token
+
+    return _id_token.fetch_id_token(auth_req, audience)
+
+
+def _sweep_failure_alert(kind: str, detail: str, result=None) -> None:
+    """Email quotes@kubeai.info on any sweep failure (Hark's alert rule)."""
+    lines = [f"Assurance sweep failure ({kind}).", ""]
+    if result is not None:
+        lines.append(f"checker result: {json.dumps(result, sort_keys=True)}")
+    lines.append(f"detail: {detail}")
+    outcome = _ht_send_email(
+        HT_QUOTES_INBOX,
+        f"Assurance sweep failure: {kind}",
+        "\n".join(lines),
+    )
+    print(f"sweep failure alert ({kind}): {outcome}", flush=True)
+
+
+@app.post("/internal/sweep")
+async def internal_sweep(body: SweepIn | None = None, request: Request = None):
+    """Trigger the weekly sweep through the checker (scheduler + manual route).
+
+    Auth mirrors the admin route: a Google-signed ID token whose email is in
+    SWEEP_TRIGGER_EMAILS (the compute service account for the weekly Cloud
+    Scheduler job, the deploy service account for the manual trigger).
+    The sweep itself proxies to the checker's /sweep so all sweep traffic
+    (scheduled and manual) follows one path, then alerts quotes@kubeai.info
+    when anything fails: checker unreachable, checker error, or store writes.
+    """
+    auth = request.headers.get("authorization", "")
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not token:
+        raise ApiError(401, "unauthorized", "Sweep trigger requires a service-account ID token.")
+    allowed = _allowed_sweep_callers()
+    if not allowed:
+        raise ApiError(503, "sweep_not_configured", "SWEEP_TRIGGER_EMAILS is not configured.")
+    if not CHECKER_URL:
+        raise ApiError(503, "checker_not_configured", "CHECKER_URL is not configured.")
+    audience = os.environ.get("ADMIN_AUDIENCE") or f"{request.url.scheme}://{request.url.netloc}"
+    try:
+        claims = _verify_admin_token(token, audience)
+    except Exception as exc:
+        print(f"sweep token verify failed: {type(exc).__name__}: {exc}", flush=True)
+        raise ApiError(401, "unauthorized", f"ID token failed verification: {type(exc).__name__}: {exc}")
+    caller = str(claims.get("email") or "").lower()
+    if caller not in allowed or not claims.get("email_verified", True):
+        raise ApiError(401, "unauthorized", "ID token is not a sweep trigger account.")
+    payload = body or SweepIn()
+    max_cards = int(payload.max_cards or SWEEP_DEFAULT_MAX_CARDS)
+    max_age_days = int(payload.max_age_days if payload.max_age_days is not None else SWEEP_DEFAULT_MAX_AGE_DAYS)
+    try:
+        response = httpx.post(
+            f"{CHECKER_URL}/sweep",
+            json={"max_cards": max_cards, "max_age_days": max_age_days},
+            headers={"Authorization": f"Bearer {_checker_id_token(CHECKER_URL)}"},
+            timeout=SWEEP_PROXY_TIMEOUT,
+        )
+    except Exception as exc:
+        detail = f"checker unreachable: {type(exc).__name__}: {exc}"
+        _sweep_failure_alert("checker unreachable", detail)
+        raise ApiError(502, "checker_unreachable", "The checker could not be reached for the sweep.")
+    if response.status_code != 200:
+        detail = f"checker /sweep answered {response.status_code}: {response.text[:500]}"
+        _sweep_failure_alert("checker error", detail)
+        raise ApiError(502, "checker_error", f"The checker answered {response.status_code} for the sweep.")
+    try:
+        result = response.json()
+    except ValueError:
+        detail = "checker /sweep answered 200 with a non-JSON body"
+        _sweep_failure_alert("checker error", detail)
+        raise ApiError(502, "checker_error", "The checker answered a non-JSON body for the sweep.")
+    failed = int(result.get("store_write_failed") or 0)
+    if failed:
+        _sweep_failure_alert(
+            "store write failures",
+            f"store_write_failed={failed} of checked={result.get('checked')}",
+            result,
+        )
+    print(
+        f"sweep via scheduler route: requested={result.get('requested')} checked={result.get('checked')} "
+        f"pass={result.get('pass')} fail={result.get('fail')} unreachable={result.get('unreachable')} "
+        f"store_write_failed={failed} by={caller}",
+        flush=True,
+    )
+    return _normalise_time_fields(result)
