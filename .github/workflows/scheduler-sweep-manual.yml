@@ -21,11 +21,10 @@ jobs:
         with:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
-      - uses: google-github-actions/setup-gcloud@v2
+          id_token: '{"audiences": ["https://api.assurance.kubeai.info"]}'
       - name: Trigger the sweep through the API proxy route
         run: |
-          TOKEN=$(gcloud auth print-identity-token --audiences=https://api.assurance.kubeai.info)
           curl -sS --max-time 870 -X POST https://api.assurance.kubeai.info/internal/sweep \
-            -H "Authorization: Bearer $TOKEN" \
+            -H "Authorization: Bearer ${{ steps.auth.outputs.auth_token }}" \
             -H "Content-Type: application/json" \
             -d "{\"max_age_days\": ${{ inputs.max_age_days }}, \"max_cards\": ${{ inputs.max_cards }}}"
