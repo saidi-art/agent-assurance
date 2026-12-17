@@ -21,10 +21,12 @@ jobs:
         with:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
-          id_token: '{"audiences": ["https://api.assurance.kubeai.info"]}'
+          token_format: 'id_token'
+          id_token_audience: 'https://api.assurance.kubeai.info'
+          id_token_include_email: 'true'
       - name: Trigger the sweep through the API proxy route
         run: |
-          curl -sS --max-time 870 -X POST https://api.assurance.kubeai.info/internal/sweep \
-            -H "Authorization: Bearer ${{ steps.auth.outputs.auth_token }}" \
+          curl -sS --fail-with-body --max-time 870 -X POST https://api.assurance.kubeai.info/internal/sweep \
+            -H "Authorization: Bearer ${{ steps.auth.outputs.id_token }}" \
             -H "Content-Type: application/json" \
             -d "{\"max_age_days\": ${{ inputs.max_age_days }}, \"max_cards\": ${{ inputs.max_cards }}}"
