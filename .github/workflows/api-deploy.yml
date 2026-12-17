@@ -23,7 +23,8 @@ jobs:
           echo "url=$(gcloud run services describe assurance-checker --project tongues-516304 --region europe-west1 --format='value(status.url)')" >> "$GITHUB_OUTPUT"
       - name: Build and deploy to Cloud Run
         run: |
-          COMPUTE_SA="$(gcloud projects describe tongues-516304 --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+          PROJNUM="$(echo '${{ secrets.WIF_PROVIDER }}' | awk -F/ '{print $5}')"
+          COMPUTE_SA="${PROJNUM}-compute@developer.gserviceaccount.com"
           gcloud run deploy assurance-api \
             --project tongues-516304 \
             --region europe-west1 \
@@ -31,4 +32,4 @@ jobs:
             --allow-unauthenticated \
             --max-instances 2 \
             --timeout 900 \
-            --update-env-vars LEDGER_PATH=/app/data/attestations.json,LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json,CHECKER_URL=${{ steps.checker.outputs.url }},SWEEP_TRIGGER_EMAILS="${COMPUTE_SA}\\,${{ secrets.WIF_SERVICE_ACCOUNT }}"
+            --update-env-vars '^;^LEDGER_PATH=/app/data/attestations.json;LEDGER_GCS_BUCKET=assurance-human-tests-t516304;LEDGER_GCS_OBJECT=attestations.json;CHECKER_URL=${{ steps.checker.outputs.url }};SWEEP_TRIGGER_EMAILS=${COMPUTE_SA},${{ secrets.WIF_SERVICE_ACCOUNT }}'
