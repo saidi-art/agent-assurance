@@ -811,125 +811,105 @@ async def admin_set_status(request_id: str, request: Request):
     raise ApiError(404, "not_found", "Unknown human-test request id.")
 
 
-# ---- Scheduler sweep proxy (Hark's 17 Dec brief: one route, weekly job plus manual) ----
-
+# ---- Scheduler sweep route (Hark 17 Dec brief) ----
+# Cloud Scheduler cannot reach the checker directly (its ingress stays
+# internal), so the weekly job calls this public API route, which verifies the
+# caller's service-account ID token and proxies the sweep to the checker over
+# private networking (direct VPC egress, configured once outside this repo).
+# The manual trigger runs through this same route. Any failure alerts
+# quotes@kubeai.info by email (Hark's failure-alert rule).
 CHECKER_URL = os.environ.get("CHECKER_URL", "").rstrip("/")
 SWEEP_TRIGGER_EMAILS = os.environ.get("SWEEP_TRIGGER_EMAILS", "")
-SWEEP_PROXY_TIMEOUT = float(os.environ.get("SWEEP_PROXY_TIMEOUT", "880"))
-SWEEP_DEFAULT_MAX_CARDS = int(os.environ.get("SWEEP_DEFAULT_MAX_CARDS", "40"))
-SWEEP_DEFAULT_MAX_AGE_DAYS = int(os.environ.get("SWEEP_DEFAULT_MAX_AGE_DAYS", "7"))
+SWEEP_PROXY_TIMEOUT = float(os.environ.get("SWEEP_PROXY_TIMEOUT", "840"))
 
 
-class SweepIn(BaseModel):
-    """POST /internal/sweep body. Empty body runs the weekly defaults."""
+class SweepProxyIn(BaseModel):
+    """Body the scheduler (and the manual trigger) sends; forwarded verbatim."""
 
-    max_cards: int | None = None
-    max_age_days: int | None = None
-
-
-def _allowed_sweep_callers() -> set:
-    """Emails of the service accounts allowed to trigger the sweep.
-
-    Both triggers authenticate with a Google ID token whose email claim must
-    be in this allowlist: the Cloud Scheduler job (compute service account)
-    and the manual GitHub Actions trigger (deploy service account).
-    """
-    return {e.strip().lower() for e in SWEEP_TRIGGER_EMAILS.split(",") if e.strip()}
+    max_cards: int = 40
+    max_age_days: int = 7
+    card_urls: list[str] | None = None
 
 
 def _checker_id_token(audience: str) -> str:
-    """ID token for the API's own service account, used to invoke the checker."""
-    import google.auth.transport.requests  # lazy; ADC on Cloud Run
-
-    credentials, project = google.auth.default()
-    auth_req = google.auth.transport.requests.Request()
-    credentials.refresh(auth_req)
-    token = google.auth.transport.requests._helpers._apply_auth_header
-    # google-auth's id_token helper keeps this off the stable surface, so mint
-    # the token through the metadata-consistent path:
-    import google.oauth2.id_token as _id_token
-
-    return _id_token.fetch_id_token(auth_req, audience)
-
-
-def _sweep_failure_alert(kind: str, detail: str, result=None) -> None:
-    """Email quotes@kubeai.info on any sweep failure (Hark's alert rule)."""
-    lines = [f"Assurance sweep failure ({kind}).", ""]
-    if result is not None:
-        lines.append(f"checker result: {json.dumps(result, sort_keys=True)}")
-    lines.append(f"detail: {detail}")
-    outcome = _ht_send_email(
-        HT_QUOTES_INBOX,
-        f"Assurance sweep failure: {kind}",
-        "\n".join(lines),
+    """Mint this service's ID token for the checker call (metadata server)."""
+    response = httpx.get(
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity",
+        params={"audience": audience, "format": "full"},
+        headers={"Metadata-Flavor": "Google"},
+        timeout=5.0,
     )
-    print(f"sweep failure alert ({kind}): {outcome}", flush=True)
+    if response.status_code != 200 or not response.text.strip():
+        raise ApiError(503, "checker_token_unavailable", "Could not mint an ID token for the checker call.")
+    return response.text.strip()
+
+
+def _sweep_failure_alert(reason: str, detail: str) -> str:
+    subject = f"KubeAI Agent Assurance: sweep failure ({reason})"
+    text = (
+        "The assurance sweep route hit a failure.\n\n"
+        f"reason: {reason}\n"
+        f"detail: {detail}\n"
+        f"at: {_ht_now_iso()}\n\n"
+        "Re-run after the cause is fixed: the manual trigger\n"
+        "(scheduler-sweep-manual) goes through the same route.\n"
+    )
+    status = _ht_send_email(HT_QUOTES_INBOX, subject, text)
+    if not status.startswith("sent"):
+        print(f"sweep alert not delivered ({status}): {reason}: {detail}", flush=True)
+    return status
 
 
 @app.post("/internal/sweep")
-async def internal_sweep(body: SweepIn | None = None, request: Request = None):
-    """Trigger the weekly sweep through the checker (scheduler + manual route).
-
-    Auth mirrors the admin route: a Google-signed ID token whose email is in
-    SWEEP_TRIGGER_EMAILS (the compute service account for the weekly Cloud
-    Scheduler job, the deploy service account for the manual trigger).
-    The sweep itself proxies to the checker's /sweep so all sweep traffic
-    (scheduled and manual) follows one path, then alerts quotes@kubeai.info
-    when anything fails: checker unreachable, checker error, or store writes.
-    """
+def internal_sweep(body: SweepProxyIn, request: Request):
     auth = request.headers.get("authorization", "")
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     if not token:
-        raise ApiError(401, "unauthorized", "Sweep trigger requires a service-account ID token.")
-    allowed = _allowed_sweep_callers()
+        raise ApiError(401, "unauthorized", "Sweep route requires a service-account ID token.")
+    allowed = {e.strip().lower() for e in SWEEP_TRIGGER_EMAILS.split(",") if e.strip()}
     if not allowed:
         raise ApiError(503, "sweep_not_configured", "SWEEP_TRIGGER_EMAILS is not configured.")
-    if not CHECKER_URL:
-        raise ApiError(503, "checker_not_configured", "CHECKER_URL is not configured.")
     audience = os.environ.get("ADMIN_AUDIENCE") or f"{request.url.scheme}://{request.url.netloc}"
     try:
         claims = _verify_admin_token(token, audience)
     except Exception as exc:
         print(f"sweep token verify failed: {type(exc).__name__}: {exc}", flush=True)
         raise ApiError(401, "unauthorized", f"ID token failed verification: {type(exc).__name__}: {exc}")
-    caller = str(claims.get("email") or "").lower()
-    if caller not in allowed or not claims.get("email_verified", True):
+    if str(claims.get("email") or "").lower() not in allowed or not claims.get("email_verified", True):
         raise ApiError(401, "unauthorized", "ID token is not a sweep trigger account.")
-    payload = body or SweepIn()
-    max_cards = int(payload.max_cards or SWEEP_DEFAULT_MAX_CARDS)
-    max_age_days = int(payload.max_age_days if payload.max_age_days is not None else SWEEP_DEFAULT_MAX_AGE_DAYS)
+    if not CHECKER_URL:
+        raise ApiError(503, "checker_not_configured", "CHECKER_URL is not configured.")
     try:
+        headers = {"Authorization": f"Bearer {_checker_id_token(CHECKER_URL)}"}
         response = httpx.post(
             f"{CHECKER_URL}/sweep",
-            json={"max_cards": max_cards, "max_age_days": max_age_days},
-            headers={"Authorization": f"Bearer {_checker_id_token(CHECKER_URL)}"},
+            json=body.model_dump(exclude_none=True),
+            headers=headers,
             timeout=SWEEP_PROXY_TIMEOUT,
         )
+    except ApiError as exc:
+        _sweep_failure_alert("setup failed", f"{exc.status_code}: {exc.detail}")
+        raise
     except Exception as exc:
-        detail = f"checker unreachable: {type(exc).__name__}: {exc}"
+        detail = f"{type(exc).__name__}: {exc}"
         _sweep_failure_alert("checker unreachable", detail)
-        raise ApiError(502, "checker_unreachable", "The checker could not be reached for the sweep.")
-    if response.status_code != 200:
-        detail = f"checker /sweep answered {response.status_code}: {response.text[:500]}"
+        raise ApiError(502, "checker_unreachable", detail)
+    if response.status_code >= 400:
+        detail = f"checker answered {response.status_code}: {response.text[:300]}"
         _sweep_failure_alert("checker error", detail)
-        raise ApiError(502, "checker_error", f"The checker answered {response.status_code} for the sweep.")
+        raise ApiError(502, "checker_error", detail)
     try:
-        result = response.json()
+        out = response.json()
     except ValueError:
-        detail = "checker /sweep answered 200 with a non-JSON body"
+        detail = f"checker returned non-JSON: {response.text[:300]}"
         _sweep_failure_alert("checker error", detail)
-        raise ApiError(502, "checker_error", "The checker answered a non-JSON body for the sweep.")
-    failed = int(result.get("store_write_failed") or 0)
+        raise ApiError(502, "checker_error", detail)
+    failed = int(out.get("store_write_failed") or 0)
     if failed:
+        ids = ", ".join(out.get("attestation_ids") or [])[:1500]
         _sweep_failure_alert(
-            "store write failures",
-            f"store_write_failed={failed} of checked={result.get('checked')}",
-            result,
+            "store writes failed",
+            f"store_write_failed={failed} of checked={out.get('checked')} "
+            f"(pass={out.get('pass')}, fail={out.get('fail')}, unreachable={out.get('unreachable')}); ids: {ids}",
         )
-    print(
-        f"sweep via scheduler route: requested={result.get('requested')} checked={result.get('checked')} "
-        f"pass={result.get('pass')} fail={result.get('fail')} unreachable={result.get('unreachable')} "
-        f"store_write_failed={failed} by={caller}",
-        flush=True,
-    )
-    return _normalise_time_fields(result)
+    return out
