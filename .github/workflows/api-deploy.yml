@@ -17,13 +17,18 @@ jobs:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
+      - name: Resolve the checker URL for the proxy route
+        id: checker
+        run: |
+          echo "url=$(gcloud run services describe assurance-checker --project tongues-516304 --region europe-west1 --format='value(status.url)')" >> "$GITHUB_OUTPUT"
       - name: Build and deploy to Cloud Run
         run: |
+          COMPUTE_SA="$(gcloud projects describe tongues-516304 --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
           gcloud run deploy assurance-api \
             --project tongues-516304 \
             --region europe-west1 \
             --source . \
             --allow-unauthenticated \
             --max-instances 2 \
-            --timeout 30 \
-            --update-env-vars LEDGER_PATH=/app/data/attestations.json,LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json
+            --timeout 900 \
+            --update-env-vars LEDGER_PATH=/app/data/attestations.json,LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json,CHECKER_URL=${{ steps.checker.outputs.url }},SWEEP_TRIGGER_EMAILS=${COMPUTE_SA},${{ secrets.WIF_SERVICE_ACCOUNT }}
