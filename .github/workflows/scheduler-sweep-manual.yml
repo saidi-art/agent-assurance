@@ -1,0 +1,31 @@
+name: scheduler-sweep-manual
+on:
+  workflow_dispatch:
+    inputs:
+      max_age_days:
+        description: "Re-check cards whose latest check is older than this many days"
+        default: "7"
+      max_cards:
+        description: "Maximum cards in this batch"
+        default: "40"
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Trigger the sweep through the API proxy route
+        run: |
+          TOKEN=$(gcloud auth print-identity-token --audiences=https://api.assurance.kubeai.info)
+          curl -sS --max-time 870 -X POST https://api.assurance.kubeai.info/internal/sweep \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"max_age_days\": ${{ inputs.max_age_days }}, \"max_cards\": ${{ inputs.max_cards }}}"

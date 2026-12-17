@@ -28,5 +28,5 @@ jobs:
             --no-allow-unauthenticated \
             --ingress=internal \
             --max-instances 2 \
-            --timeout 30 \
+            --timeout 900 \
             --set-env-vars LEDGER_GCS_BUCKET=assurance-human-tests-t516304,LEDGER_GCS_OBJECT=attestations.json
